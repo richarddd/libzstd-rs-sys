@@ -156,7 +156,6 @@ dependencies = [
 name = "libzstd-rs-sys"
 version = "0.0.1-prerelease.2"
 dependencies = [
- "cc",
  "libc",
  "quickcheck",
  "xxhash-rust",

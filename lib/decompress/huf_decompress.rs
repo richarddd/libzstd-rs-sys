@@ -8,17 +8,10 @@ use crate::lib::common::bitstream::{BIT_DStream_t, BitContainerType, StreamStatu
 use crate::lib::common::entropy_common::HUF_readStats_wksp;
 use crate::lib::common::error_private::{ERR_isError, Error};
 use crate::lib::common::huf::{
-    HUF_flags_bmi2, HUF_flags_disableAsm, HUF_flags_disableFast, HUF_SYMBOLVALUE_MAX,
-    HUF_TABLELOG_MAX,
+    HUF_flags_bmi2, HUF_flags_disableFast, HUF_SYMBOLVALUE_MAX, HUF_TABLELOG_MAX,
 };
 use crate::lib::common::mem::{MEM_read64, MEM_readLEST, MEM_write16};
 use crate::lib::decompress::Workspace;
-
-#[cfg(all(unix, target_arch = "x86_64"))]
-extern "C" {
-    fn HUF_decompress4X1_usingDTable_internal_fast_asm_loop(args: &mut HUF_DecompressFastArgs);
-    fn HUF_decompress4X2_usingDTable_internal_fast_asm_loop(args: &mut HUF_DecompressFastArgs);
-}
 
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -633,7 +626,21 @@ macro_rules! HUF_4X_FOR_EACH_STREAM {
     };
 }
 
+/// Thin wrapper preserving the `HUF_DecompressFastLoopFn`-compatible signature.
+/// The actual loop body lives in `..._inner`, which is compiled with BMI2 on
+/// x86_64 so LLVM can use `shrx`/`shlx`/`bzhi` (the DYNAMIC_BMI2 dispatch in
+/// `HUF_decompress4X1_usingDTable_internal` guarantees bmi2 is present before
+/// this path is reached on x86_64).
+///
+/// SAFETY: on x86_64 the caller has verified the bmi2 feature is available.
 unsafe extern "C" fn HUF_decompress4X1_usingDTable_internal_fast_c_loop(
+    args: &mut HUF_DecompressFastArgs,
+) {
+    unsafe { HUF_decompress4X1_usingDTable_internal_fast_c_loop_inner(args) }
+}
+
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "bmi2"))]
+unsafe fn HUF_decompress4X1_usingDTable_internal_fast_c_loop_inner(
     args: &mut HUF_DecompressFastArgs,
 ) {
     let dtable = args.dt.as_symbols();
@@ -836,23 +843,34 @@ fn HUF_decompress4X1_usingDTable_internal(
     DTable: &DTable,
     flags: core::ffi::c_int,
 ) -> size_t {
-    if flags & HUF_flags_bmi2 as core::ffi::c_int != 0 {
-        let loopFn = match flags & HUF_flags_disableAsm as i32 {
-            #[cfg(all(unix, target_arch = "x86_64"))]
-            0 => HUF_decompress4X1_usingDTable_internal_fast_asm_loop as HUF_DecompressFastLoopFn,
-            _ => HUF_decompress4X1_usingDTable_internal_fast_c_loop as HUF_DecompressFastLoopFn,
+    // On x86_64 the scalar fallback has a bmi2-specialized variant and the fast
+    // loop relies on BMI2-class instructions, so when the CPU lacks bmi2 we go
+    // straight to the scalar fallback (matching the C reference's DYNAMIC_BMI2
+    // behavior). On every other target the portable Rust fast loop is always
+    // eligible; it self-gates to 64-bit little-endian inside
+    // `HUF_DecompressFastArgs::new` and otherwise falls through to the scalar
+    // body.
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    if flags & HUF_flags_bmi2 as core::ffi::c_int == 0 {
+        return HUF_decompress4X1_usingDTable_internal_default(dst, src, DTable);
+    }
+
+    if HUF_ENABLE_FAST_DECODE != 0 && flags & HUF_flags_disableFast as core::ffi::c_int == 0 {
+        let ret = unsafe {
+            HUF_decompress4X1_usingDTable_internal_fast(
+                dst.subslice(..),
+                src,
+                DTable,
+                HUF_decompress4X1_usingDTable_internal_fast_c_loop,
+            )
         };
-
-        if HUF_ENABLE_FAST_DECODE != 0 && flags & HUF_flags_disableFast as core::ffi::c_int == 0 {
-            let ret = unsafe {
-                HUF_decompress4X1_usingDTable_internal_fast(dst.subslice(..), src, DTable, loopFn)
-            };
-            if ret != 0 {
-                return ret;
-            }
+        if ret != 0 {
+            return ret;
         }
+    }
 
-        // SAFETY: bmi2 is enabled.
+    if flags & HUF_flags_bmi2 as core::ffi::c_int != 0 {
+        // SAFETY: bmi2 is only set on targets that support it.
         unsafe { HUF_decompress4X1_usingDTable_internal_bmi2(dst, src, DTable) }
     } else {
         HUF_decompress4X1_usingDTable_internal_default(dst, src, DTable)
@@ -1442,7 +1460,18 @@ fn HUF_decompress4X2_usingDTable_internal_default(
     HUF_decompress4X2_usingDTable_internal_body(dst, src, DTable)
 }
 
+/// See `HUF_decompress4X1_usingDTable_internal_fast_c_loop` for the wrapper +
+/// BMI2 inner rationale.
+///
+/// SAFETY: on x86_64 the caller has verified the bmi2 feature is available.
 unsafe extern "C" fn HUF_decompress4X2_usingDTable_internal_fast_c_loop(
+    args: &mut HUF_DecompressFastArgs,
+) {
+    unsafe { HUF_decompress4X2_usingDTable_internal_fast_c_loop_inner(args) }
+}
+
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "bmi2"))]
+unsafe fn HUF_decompress4X2_usingDTable_internal_fast_c_loop_inner(
     args: &mut HUF_DecompressFastArgs,
 ) {
     let dtable: &[HUF_DEltX2; 4096] = core::mem::transmute(args.dt);
@@ -1643,23 +1672,28 @@ fn HUF_decompress4X2_usingDTable_internal(
     DTable: &DTable,
     flags: core::ffi::c_int,
 ) -> size_t {
-    if flags & HUF_flags_bmi2 as core::ffi::c_int != 0 {
-        let loopFn = match flags & HUF_flags_disableAsm as core::ffi::c_int {
-            #[cfg(all(unix, target_arch = "x86_64"))]
-            0 => HUF_decompress4X2_usingDTable_internal_fast_asm_loop as HUF_DecompressFastLoopFn,
-            _ => HUF_decompress4X2_usingDTable_internal_fast_c_loop as HUF_DecompressFastLoopFn,
+    // See `HUF_decompress4X1_usingDTable_internal` for the dispatch rationale.
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    if flags & HUF_flags_bmi2 as core::ffi::c_int == 0 {
+        return HUF_decompress4X2_usingDTable_internal_default(dst, src, DTable);
+    }
+
+    if HUF_ENABLE_FAST_DECODE != 0 && flags & HUF_flags_disableFast as core::ffi::c_int == 0 {
+        let ret = unsafe {
+            HUF_decompress4X2_usingDTable_internal_fast(
+                dst.subslice(..),
+                src,
+                DTable,
+                HUF_decompress4X2_usingDTable_internal_fast_c_loop,
+            )
         };
-
-        if HUF_ENABLE_FAST_DECODE != 0 && flags & HUF_flags_disableFast as core::ffi::c_int == 0 {
-            let ret = unsafe {
-                HUF_decompress4X2_usingDTable_internal_fast(dst.subslice(..), src, DTable, loopFn)
-            };
-            if ret != 0 {
-                return ret;
-            }
+        if ret != 0 {
+            return ret;
         }
+    }
 
-        // SAFETY: the bmi2 feature is enabled.
+    if flags & HUF_flags_bmi2 as core::ffi::c_int != 0 {
+        // SAFETY: bmi2 is only set on targets that support it.
         unsafe { HUF_decompress4X2_usingDTable_internal_bmi2(dst, src, DTable) }
     } else {
         HUF_decompress4X2_usingDTable_internal_default(dst, src, DTable)

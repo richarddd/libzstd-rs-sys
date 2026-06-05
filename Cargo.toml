@@ -23,7 +23,6 @@ include = [
     "lib/**/*.rs",
     "lib/common/portability_macros.h",
     "zstd.h",
-    "lib/decompress/huf_decompress_amd64.S",
 ]
 
 [lib]
@@ -41,9 +40,6 @@ debug = true
 
 [dependencies]
 libc = "0.2"
-
-[target.'cfg(target_arch = "x86_64")'.build-dependencies]
-cc = "1.2.30"
 
 [dev-dependencies]
 quickcheck = "1.0.3"

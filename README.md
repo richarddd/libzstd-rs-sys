@@ -25,6 +25,14 @@ target/release/liblibzstd_rs_sys.a
 
 In the future we hope to hook into `zstd-rs` for more convenient usage from rust itself.
 
+## Build requirements
+
+The crate is **pure Rust and builds with only the Rust toolchain on every
+target** — no C compiler, assembler, or build script is required, and the only
+dependency is `libc`. Huffman decoding uses a portable Rust fast loop whose
+generated code matches the hand-written assembly used by upstream zstd on modern
+rustc/LLVM (same `shrx`/`movzwl`/`shlx` decode and `tzcnt`-based reload).
+
 ## Performance
 
 We track our performance at https://trifectatechfoundation.github.io/libzstd-rs-sys-bench/.
